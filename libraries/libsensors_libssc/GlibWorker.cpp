@@ -14,34 +14,47 @@
 
 #include <cerrno>
 #include <future>
+#include <memory>
 
 namespace aidl::android::hardware::sensors::mainline {
 
 namespace {
 
 struct InvokeContext {
-    const GlibWorker::Task* task = nullptr;
+    GlibWorker::Task task;
     std::promise<int32_t> result;
     // Only touched on the thread dispatching the source.
     bool completed = false;
 };
 
+using InvokeContextHolder = std::shared_ptr<InvokeContext>;
+
 gboolean InvokeTrampoline(gpointer data) {
-    auto* context = static_cast<InvokeContext*>(data);
-    const int32_t result = (*context->task)();
-    context->completed = true;
-    context->result.set_value(result);
+    auto* holder = static_cast<InvokeContextHolder*>(data);
+    InvokeContext& context = **holder;
+    const int32_t result = context.task();
+    context.completed = true;
+    context.result.set_value(result);
     return G_SOURCE_REMOVE;
 }
 
 // Runs when the source is destroyed, after the callback or instead of it.
+// The context is owned by the source: it must not live on Invoke()'s stack,
+// because this callback can run after future.get() has returned.  A stack
+// context would be reused by the next Invoke() and this callback would then
+// lock the new caller's promise mutex while it is waiting (observed as a
+// wedged GLib worker and a stuck sensor HAL binder thread).
 void InvokeDestroyed(gpointer data) {
-    auto* context = static_cast<InvokeContext*>(data);
-    if (!context->completed) {
+    auto* holder = static_cast<InvokeContextHolder*>(data);
+    InvokeContext& context = **holder;
+    if (!context.completed) {
+        context.completed = true;
+        context.result.set_value(-EIO);
+        // Wake the caller before logging: logging can block and the caller
+        // must not be held hostage by a stuck logd.
         LOG(ERROR) << "GLib task discarded before it could run";
-        context->completed = true;
-        context->result.set_value(-EIO);
     }
+    delete holder;
 }
 
 }  // namespace
@@ -88,9 +101,10 @@ int32_t GlibWorker::Invoke(const Task& task) {
         return task();
     }
 
-    InvokeContext context;
-    context.task = &task;
-    std::future<int32_t> future = context.result.get_future();
+    auto context = std::make_shared<InvokeContext>();
+    context->task = task;
+    std::future<int32_t> future = context->result.get_future();
+    auto* holder = new InvokeContextHolder(context);
 
     /*
      * Attach the task as an idle source instead of using
@@ -105,7 +119,7 @@ int32_t GlibWorker::Invoke(const Task& task) {
      */
     GSource* source = g_idle_source_new();
     g_source_set_priority(source, G_PRIORITY_DEFAULT);
-    g_source_set_callback(source, InvokeTrampoline, &context, InvokeDestroyed);
+    g_source_set_callback(source, InvokeTrampoline, holder, InvokeDestroyed);
     g_source_attach(source, g_main_context_default());
     g_source_unref(source);
 
