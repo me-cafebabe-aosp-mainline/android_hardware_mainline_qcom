@@ -155,6 +155,7 @@ static void rmtfs_iovec(int sock, struct qrtr_packet *pkt)
 	struct rmtfd *rmtfd = NULL;
 	uint32_t caller_id = 0;
 	size_t num_entries = 0;
+	uint32_t num_sector;
 	off_t sector_base;
 	uint8_t is_write = 0;
 	off_t phys_base;
@@ -192,8 +193,19 @@ static void rmtfs_iovec(int sock, struct qrtr_packet *pkt)
 		phys_base = entries[i].phys_offset;
 		sector_base = entries[i].sector_addr * SECTOR_SIZE;
 		offset = 0;
+		num_sector = entries[i].num_sector;
 
-		for (j = 0; j < entries[i].num_sector; j++) {
+		/*
+		 * OPPO modems ask for no sectors at no address, and expect the
+		 * whole file at the start of the buffer allocated to them.
+		 */
+		if (!is_write && !num_sector) {
+			num_sector = storage_whole_file_sectors(rmtfd);
+			sector_base = 0;
+			phys_base = rmtfs_mem_alloc(rmem, num_sector * SECTOR_SIZE);
+		}
+
+		for (j = 0; j < num_sector; j++) {
 			if (is_write) {
 				n = rmtfs_mem_read(rmem, phys_base + offset, buf, SECTOR_SIZE);
 				if (n == SECTOR_SIZE)
@@ -505,7 +517,7 @@ int main(int argc, char **argv)
 	int option;
 	const char *storage_root = NULL;
 
-	while ((option = getopt(argc, argv, "o:S:Prsv")) != -1) {
+	while ((option = getopt(argc, argv, "o:F:S:Prsv")) != -1) {
 		switch (option) {
 		/*
 		 * -o sets the directory where EFS images are stored,
@@ -514,6 +526,17 @@ int main(int argc, char **argv)
 		 */
 		case 'o':
 			storage_root = optarg;
+			break;
+
+		/*
+		 * -F <rmtfs path>=<file> serves one more file, read-only. A
+		 * read of no sectors gets all of it, as OPPO modems expect.
+		 */
+		case 'F':
+			if (storage_add_file(optarg)) {
+				fprintf(stderr, "Couldn't add file '%s'\n", optarg);
+				return 1;
+			}
 			break;
 
 		/* -P to find and use raw EFS partitions */
