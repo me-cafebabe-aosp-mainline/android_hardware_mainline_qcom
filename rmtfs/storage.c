@@ -9,6 +9,7 @@
 #include "rmtfs.h"
 
 #define MAX_CALLERS 10
+#define MAX_FILES 4
 #define STORAGE_MAX_SIZE (16 * 1024 * 1024)
 
 #define BY_PARTLABEL_PATH "/dev/disk/by-partlabel"
@@ -19,6 +20,7 @@ struct partition {
 	const char *path;
 	const char *actual;
 	const char *partlabel;
+	bool whole_file;
 };
 
 struct rmtfd {
@@ -49,6 +51,9 @@ static const struct partition partition_table[] = {
 
 static struct rmtfd rmtfds[MAX_CALLERS];
 
+/* Files added by path, on top of the table above */
+static struct partition files[MAX_FILES + 1];
+
 static int storage_populate_shadow_buf(struct rmtfd *rmtfd, const char *file);
 
 int storage_init(const char *storage_root, bool read_only, bool use_partitions)
@@ -71,6 +76,28 @@ int storage_init(const char *storage_root, bool read_only, bool use_partitions)
 		rmtfds[i].fd = -1;
 		rmtfds[i].shadow_buf = NULL;
 	}
+
+	return 0;
+}
+
+/* Takes "<rmtfs path>=<file>" and keeps pointing into it */
+int storage_add_file(char *spec)
+{
+	char *file = strchr(spec, '=');
+	int i;
+
+	if (!file || file == spec || !file[1])
+		return -EINVAL;
+
+	for (i = 0; i < MAX_FILES && files[i].path; i++)
+		;
+	if (i == MAX_FILES)
+		return -ENOSPC;
+
+	*file++ = '\0';
+	files[i].path = spec;
+	files[i].actual = file;
+	files[i].whole_file = true;
 
 	return 0;
 }
@@ -119,6 +146,11 @@ struct rmtfd *storage_open(unsigned node, const char *path, const char *slot_suf
 			goto found;
 	}
 
+	for (part = files; part->path; part++) {
+		if (strcmp(part->path, path) == 0)
+			goto found;
+	}
+
 	fprintf(stderr, "[RMTFS storage] request for unknown partition '%s', rejecting\n", path);
 	return NULL;
 
@@ -142,6 +174,16 @@ found:
 		return NULL;
 	}
 
+	/* An added file is only ever read, whatever -r says */
+	if (part->whole_file) {
+		if (storage_populate_shadow_buf(rmtfd, part->actual) < 0) {
+			fprintf(stderr, "[storage] failed to open '%s' (requested '%s'): %s\n",
+					part->actual, part->path, strerror(errno));
+			return NULL;
+		}
+		goto opened;
+	}
+
 	if (storage_use_partitions)
 		file = part->partlabel;
 	else
@@ -162,6 +204,7 @@ found:
 			return NULL;
 	}
 
+opened:
 	rmtfd->node = node;
 	rmtfd->partition = part;
 
@@ -218,7 +261,7 @@ ssize_t storage_pread(const struct rmtfd *rmtfd, void *buf, size_t nbyte, off_t 
 {
 	ssize_t n;
 
-	if (!storage_read_only) {
+	if (rmtfd->fd >= 0) {
 		n = pread(rmtfd->fd, buf, nbyte, offset);
 	} else {
 		n = MIN((ssize_t)nbyte, (ssize_t)rmtfd->shadow_len - offset);
@@ -239,7 +282,7 @@ ssize_t storage_pwrite(struct rmtfd *rmtfd, const void *buf, size_t nbyte, off_t
 	size_t new_len = offset + nbyte;
 	void *new_buf;
 
-	if (!storage_read_only)
+	if (rmtfd->fd >= 0)
 		return pwrite(rmtfd->fd, buf, nbyte, offset);
 
 	if (new_len >= STORAGE_MAX_SIZE) {
@@ -266,10 +309,19 @@ ssize_t storage_pwrite(struct rmtfd *rmtfd, const void *buf, size_t nbyte, off_t
 
 int storage_sync(struct rmtfd *rmtfd)
 {
-	if (storage_read_only)
+	if (storage_read_only || rmtfd->fd < 0)
 		return 0;
 	
 	return fdatasync(rmtfd->fd);
+}
+
+/* How much an added file holds, and 0 for anything else */
+size_t storage_whole_file_sectors(const struct rmtfd *rmtfd)
+{
+	if (!rmtfd->partition || !rmtfd->partition->whole_file)
+		return 0;
+
+	return (rmtfd->shadow_len + SECTOR_SIZE - 1) / SECTOR_SIZE;
 }
 
 static int storage_populate_shadow_buf(struct rmtfd *rmtfd, const char *file)
