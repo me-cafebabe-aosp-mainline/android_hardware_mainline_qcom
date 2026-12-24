@@ -11,3 +11,14 @@ cc_binary {
     ],
     shared_libs: ["libqrtr"],
 }
+
+cc_test {
+    name: "rmtfs_storage_test",
+    vendor: true,
+    gtest: false,
+    srcs: [
+        "storage.c",
+        "storage_test.c",
+    ],
+    shared_libs: ["libqrtr"],
+}

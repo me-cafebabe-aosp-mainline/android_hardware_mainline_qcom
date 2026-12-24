@@ -517,7 +517,7 @@ int main(int argc, char **argv)
 	int option;
 	const char *storage_root = NULL;
 
-	while ((option = getopt(argc, argv, "o:F:S:Prsv")) != -1) {
+	while ((option = getopt(argc, argv, "o:C:F:S:Prsv")) != -1) {
 		switch (option) {
 		/*
 		 * -o sets the directory where EFS images are stored,
@@ -526,6 +526,14 @@ int main(int argc, char **argv)
 		 */
 		case 'o':
 			storage_root = optarg;
+			break;
+
+		/*
+		 * -C <dir> keeps what the modem writes in copies of the storage
+		 * in <dir>, made on first use. The storage is then only read.
+		 */
+		case 'C':
+			storage_keep_copies(optarg);
 			break;
 
 		/*
