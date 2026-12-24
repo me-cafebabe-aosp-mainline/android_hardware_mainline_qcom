@@ -27,6 +27,7 @@ struct rmtfd;
 
 int storage_init(const char *storage_root, bool read_only, bool use_partitions);
 int storage_add_file(char *spec);
+void storage_keep_copies(const char *dir);
 #define SLOT_SUFFIX_LEN	(2 + 1) /* "_a" or "_b", null-terminated */
 struct rmtfd *storage_open(unsigned node, const char *path, const char *slot_suffix);
 struct rmtfd *storage_get(unsigned node, int caller_id);
