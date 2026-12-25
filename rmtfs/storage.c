@@ -2,6 +2,7 @@
 #include <sys/types.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,6 +10,7 @@
 #include "rmtfs.h"
 
 #define MAX_CALLERS 10
+#define MAX_FILES 4
 #define STORAGE_MAX_SIZE (16 * 1024 * 1024)
 
 #define BY_PARTLABEL_PATH "/dev/disk/by-partlabel"
@@ -19,12 +21,15 @@ struct partition {
 	const char *path;
 	const char *actual;
 	const char *partlabel;
+	bool whole_file;
 };
 
 struct rmtfd {
 	unsigned id;
 	unsigned node;
 	int fd;
+	/* What a copy may hold, 0 if the file behind fd sets its own limit */
+	size_t size;
 	unsigned dev_error;
 	const struct partition *partition;
 
@@ -35,6 +40,7 @@ struct rmtfd {
 static const char *storage_dir = "/boot";
 static int storage_read_only;
 static int storage_use_partitions;
+static const char *storage_copy_dir;
 
 static const struct partition partition_table[] = {
 	{ "/boot/modem_fs1", "modem_fs1", "modemst1" },
@@ -48,6 +54,9 @@ static const struct partition partition_table[] = {
 };
 
 static struct rmtfd rmtfds[MAX_CALLERS];
+
+/* Files added by path, on top of the table above */
+static struct partition files[MAX_FILES + 1];
 
 static int storage_populate_shadow_buf(struct rmtfd *rmtfd, const char *file);
 
@@ -75,13 +84,149 @@ int storage_init(const char *storage_root, bool read_only, bool use_partitions)
 	return 0;
 }
 
+/*
+ * Keeps what the modem writes in copies of the storage in `dir`. The storage
+ * itself is then only read.
+ */
+void storage_keep_copies(const char *dir)
+{
+	storage_copy_dir = dir;
+}
+
+/* Takes "<rmtfs path>=<file>" and keeps pointing into it */
+int storage_add_file(char *spec)
+{
+	char *file = strchr(spec, '=');
+	int i;
+
+	if (!file || file == spec || !file[1])
+		return -EINVAL;
+
+	for (i = 0; i < MAX_FILES && files[i].path; i++)
+		;
+	if (i == MAX_FILES)
+		return -ENOSPC;
+
+	*file++ = '\0';
+	files[i].path = spec;
+	files[i].actual = file;
+	files[i].whole_file = true;
+
+	return 0;
+}
+
+static int storage_sync_dir(const char *dir)
+{
+	int ret;
+	int fd;
+
+	fd = open(dir, O_RDONLY | O_DIRECTORY);
+	if (fd < 0)
+		return -1;
+	ret = fsync(fd);
+	close(fd);
+
+	return ret;
+}
+
+/* Copies all of `source` to `path`, which appears only once it is complete */
+static int storage_make_copy(const char *source, const char *path)
+{
+	char tmp[PATH_MAX];
+	char buf[4096];
+	int saved_errno;
+	int ret = -1;
+	ssize_t n;
+	int out;
+	int in;
+
+	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+
+	in = open(source, O_RDONLY);
+	if (in < 0)
+		return -1;
+
+	out = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	if (out < 0)
+		goto err_close_in;
+
+	while ((n = read(in, buf, sizeof(buf))) > 0) {
+		errno = ENOSPC;
+		if (write(out, buf, n) != n)
+			goto err_unlink;
+	}
+
+	if (n < 0 || fsync(out) || rename(tmp, path))
+		goto err_unlink;
+
+	ret = storage_sync_dir(storage_copy_dir);
+
+err_unlink:
+	saved_errno = errno;
+	if (ret)
+		unlink(tmp);
+	close(out);
+	errno = saved_errno;
+err_close_in:
+	saved_errno = errno;
+	close(in);
+	errno = saved_errno;
+
+	return ret;
+}
+
+/*
+ * Opens the copy of `source` that takes the modem's writes, making it first if
+ * there is none.
+ */
+static int storage_open_copy(struct rmtfd *rmtfd, const char *source)
+{
+	const char *name = strrchr(source, '/');
+	char path[PATH_MAX];
+	off_t size;
+	int fd;
+
+	snprintf(path, sizeof(path), "%s/%s", storage_copy_dir, name ? name + 1 : source);
+
+	fd = open(path, O_RDWR);
+	if (fd < 0) {
+		if (errno != ENOENT || storage_make_copy(source, path))
+			return -1;
+		fd = open(path, O_RDWR);
+		if (fd < 0)
+			return -1;
+	}
+
+	size = lseek(fd, 0, SEEK_END);
+	/* Nothing to serve from: the storage itself is better */
+	if (size <= 0) {
+		close(fd);
+		errno = ENODATA;
+		return -1;
+	}
+
+	rmtfd->fd = fd;
+	rmtfd->size = size;
+	rmtfd->shadow_len = 0;
+
+	return 0;
+}
+
 static int fd_open(struct rmtfd *rmtfd, const char *fspath, const struct partition *part)
 {
+	int copy_errno = 0;
 	int saved_errno;
 	int ret;
 	int fd;
 
-	if (!storage_read_only) {
+	if (storage_copy_dir) {
+		if (!storage_open_copy(rmtfd, fspath))
+			return 0;
+		copy_errno = errno;
+	}
+
+	/* With copies the storage is never written, even if one cannot be made */
+	if (!storage_read_only && !storage_copy_dir) {
 		fd = open(fspath, O_RDWR);
 		if (fd < 0) {
 			saved_errno = errno;
@@ -90,6 +235,7 @@ static int fd_open(struct rmtfd *rmtfd, const char *fspath, const struct partiti
 			return saved_errno;
 		}
 		rmtfd->fd = fd;
+		rmtfd->size = 0;
 		rmtfd->shadow_len = 0;
 	} else {
 		ret = storage_populate_shadow_buf(rmtfd, fspath);
@@ -99,6 +245,9 @@ static int fd_open(struct rmtfd *rmtfd, const char *fspath, const struct partiti
 					fspath, part->path, strerror(saved_errno));
 			return saved_errno;
 		}
+		if (storage_copy_dir)
+			fprintf(stderr, "[storage] no copy of '%s' in '%s', writes to it last until reboot: %s\n",
+					fspath, storage_copy_dir, strerror(copy_errno));
 	}
 
 	return 0;
@@ -115,6 +264,11 @@ struct rmtfd *storage_open(unsigned node, const char *path, const char *slot_suf
 	int i;
 
 	for (part = partition_table; part->path; part++) {
+		if (strcmp(part->path, path) == 0)
+			goto found;
+	}
+
+	for (part = files; part->path; part++) {
 		if (strcmp(part->path, path) == 0)
 			goto found;
 	}
@@ -142,6 +296,16 @@ found:
 		return NULL;
 	}
 
+	/* An added file is only ever read, whatever -r says */
+	if (part->whole_file) {
+		if (storage_populate_shadow_buf(rmtfd, part->actual) < 0) {
+			fprintf(stderr, "[storage] failed to open '%s' (requested '%s'): %s\n",
+					part->actual, part->path, strerror(errno));
+			return NULL;
+		}
+		goto opened;
+	}
+
 	if (storage_use_partitions)
 		file = part->partlabel;
 	else
@@ -162,6 +326,7 @@ found:
 			return NULL;
 	}
 
+opened:
 	rmtfd->node = node;
 	rmtfd->partition = part;
 
@@ -218,7 +383,7 @@ ssize_t storage_pread(const struct rmtfd *rmtfd, void *buf, size_t nbyte, off_t 
 {
 	ssize_t n;
 
-	if (!storage_read_only) {
+	if (rmtfd->fd >= 0) {
 		n = pread(rmtfd->fd, buf, nbyte, offset);
 	} else {
 		n = MIN((ssize_t)nbyte, (ssize_t)rmtfd->shadow_len - offset);
@@ -239,8 +404,14 @@ ssize_t storage_pwrite(struct rmtfd *rmtfd, const void *buf, size_t nbyte, off_t
 	size_t new_len = offset + nbyte;
 	void *new_buf;
 
-	if (!storage_read_only)
+	if (rmtfd->fd >= 0) {
+		/* A copy takes what its partition would: nothing past its end */
+		if (rmtfd->size && new_len > rmtfd->size) {
+			errno = ENOSPC;
+			return -1;
+		}
 		return pwrite(rmtfd->fd, buf, nbyte, offset);
+	}
 
 	if (new_len >= STORAGE_MAX_SIZE) {
 		fprintf(stderr, "write to %zd bytes exceededs max size\n", new_len);
@@ -266,10 +437,20 @@ ssize_t storage_pwrite(struct rmtfd *rmtfd, const void *buf, size_t nbyte, off_t
 
 int storage_sync(struct rmtfd *rmtfd)
 {
-	if (storage_read_only)
+	/* With no file behind it, what was written is only in memory */
+	if (rmtfd->fd < 0)
 		return 0;
-	
+
 	return fdatasync(rmtfd->fd);
+}
+
+/* How much an added file holds, and 0 for anything else */
+size_t storage_whole_file_sectors(const struct rmtfd *rmtfd)
+{
+	if (!rmtfd->partition || !rmtfd->partition->whole_file)
+		return 0;
+
+	return (rmtfd->shadow_len + SECTOR_SIZE - 1) / SECTOR_SIZE;
 }
 
 static int storage_populate_shadow_buf(struct rmtfd *rmtfd, const char *file)
