@@ -1,0 +1,19 @@
+//
+// SPDX-FileCopyrightText: The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+//
+
+sh_binary {
+    name: "set_wlan_address",
+    filename: "set_wlan_address.sh",
+    src: "set_wlan_address.sh",
+    vendor: true,
+    required: ["set_wlan_address.rc"],
+}
+
+prebuilt_etc {
+    name: "set_wlan_address.rc",
+    src: "set_wlan_address.rc",
+    sub_dir: "init",
+    vendor: true,
+}

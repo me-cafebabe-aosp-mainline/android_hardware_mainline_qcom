@@ -1,0 +1,12 @@
+# Android may ask for the factory address before the modem has answered
+on init
+    setprop vendor.wifi.factory_address unknown
+
+# The device starts this once the modem answers
+service set_wlan_address /vendor/bin/set_wlan_address.sh
+    class late_start
+    disabled
+    oneshot
+    user root
+    group system
+    capabilities NET_ADMIN
